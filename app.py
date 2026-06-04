@@ -39,6 +39,7 @@ from schoolops.models import (
     STATUS_IN_PROGRESS,
 )
 from schoolops.services import (
+    brief_service,
     document_service,
     export_service,
     learning_service,
@@ -493,6 +494,101 @@ def page_calendar() -> None:
             )
 
 
+def _brief_task_table(tasks) -> None:
+    if not tasks:
+        st.markdown('<div class="schoolops-muted">해당 항목이 없습니다.</div>',
+                    unsafe_allow_html=True)
+        return
+    st.dataframe(
+        [{
+            "마감": t.due_date or "날짜 확인 필요",
+            "D-Day": task_service.d_day_label(t, TODAY),
+            "업무명": t.title,
+            "담당": t.owner or "미지정",
+            "제출물": t.outputs_text() or "-",
+            "위험도": RISK_LABELS.get(t.risk_level, t.risk_level),
+        } for t in tasks],
+        use_container_width=True, hide_index=True,
+    )
+
+
+def page_weekly_brief() -> None:
+    page_header("주간 브리핑", "이번 주 해야 할 일을 한 장으로 모았습니다. 인쇄용 문서로 내보낼 수 있습니다.")
+    tasks = task_service.all_tasks()
+    if not tasks:
+        st.info("분석된 업무가 없습니다. '공문 분석'에서 먼저 분석하세요.")
+        return
+
+    brief = brief_service.build_weekly_brief(TODAY)
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("이번 주 마감", len(brief.due_this_week))
+    c2.metric("마감 경과", len(brief.overdue))
+    c3.metric("증빙 미확인", len(brief.evidence_pending))
+    c4.metric("검토 필요", len(brief.needs_review))
+
+    if brief.overdue:
+        st.markdown('<div class="schoolops-section-title">① 마감 경과 — 즉시 확인</div>',
+                    unsafe_allow_html=True)
+        _brief_task_table(brief.overdue)
+
+    st.markdown('<div class="schoolops-section-title">② 이번 주 마감</div>', unsafe_allow_html=True)
+    _brief_task_table(brief.due_this_week)
+
+    st.markdown('<div class="schoolops-section-title">③ 고위험 업무</div>', unsafe_allow_html=True)
+    _brief_task_table(brief.high_risk)
+
+    st.markdown('<div class="schoolops-section-title">④ 증빙 미확인 예산</div>', unsafe_allow_html=True)
+    if not brief.evidence_pending:
+        st.markdown('<div class="schoolops-muted">증빙 확인이 필요한 예산 항목이 없습니다.</div>',
+                    unsafe_allow_html=True)
+    else:
+        rows = []
+        for ep in brief.evidence_pending:
+            for b in ep.budgets:
+                rows.append({
+                    "업무명": ep.task.title, "품목": b.item,
+                    "금액(원)": f"{b.total:,.0f}",
+                    "증빙 요구사항": b.evidence_required or "확인 필요",
+                })
+        st.dataframe(rows, use_container_width=True, hide_index=True)
+
+    st.markdown('<div class="schoolops-section-title">⑤ 검토 필요</div>', unsafe_allow_html=True)
+    if not brief.needs_review:
+        st.markdown('<div class="schoolops-muted">검토가 필요한 업무가 없습니다.</div>',
+                    unsafe_allow_html=True)
+    else:
+        for t in brief.needs_review:
+            flag = "🔒 개인정보 주의" if t.privacy_warning else "확인 필요"
+            st.markdown(f'<div class="schoolops-muted">· [{flag}] {html.escape(t.title)}</div>',
+                        unsafe_allow_html=True)
+
+    st.markdown('<div class="schoolops-section-title">브리핑 내보내기</div>', unsafe_allow_html=True)
+    if st.button("주간 브리핑 생성 (DOCX + Excel)", type="primary", key="gen_brief"):
+        with st.spinner("브리핑 생성 중..."):
+            docx_path, xlsx_path = export_service.export_weekly_brief(TODAY)
+        st.session_state["brief_docx"] = str(docx_path)
+        st.session_state["brief_xlsx"] = str(xlsx_path)
+        st.success(f"생성됨: {Path(docx_path).name}, {Path(xlsx_path).name}")
+
+    bd, bx = st.session_state.get("brief_docx"), st.session_state.get("brief_xlsx")
+    cols = st.columns(2)
+    if bd and Path(bd).exists():
+        with cols[0], open(bd, "rb") as fh:
+            st.download_button(
+                f"⬇ {Path(bd).name}", fh.read(), file_name=Path(bd).name,
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                key="dl_brief_docx",
+            )
+    if bx and Path(bx).exists():
+        with cols[1], open(bx, "rb") as fh:
+            st.download_button(
+                f"⬇ {Path(bx).name}", fh.read(), file_name=Path(bx).name,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="dl_brief_xlsx",
+            )
+
+
 def page_drafts() -> None:
     page_header("문서 초안 생성", "결재·공문·결과보고서·안내문·인수인계서 초안을 만듭니다. 모든 초안은 교사 검토가 필요합니다.")
     st.markdown(
@@ -766,6 +862,7 @@ PAGES = {
     "받은 문서함": page_inbox,
     "업무 카드": page_task_cards,
     "캘린더 / D-Day": page_calendar,
+    "주간 브리핑": page_weekly_brief,
     "문서 초안": page_drafts,
     "작년 문서 찾기": page_find_last_year,
     "인수인계": page_handover,

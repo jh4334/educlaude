@@ -8,9 +8,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from .. import database as db
-from ..generators import docx_generator, excel_generator, handover_generator
+from ..generators import (
+    brief_generator,
+    docx_generator,
+    excel_generator,
+    handover_generator,
+)
 from ..models import Output, Task
-from . import document_service
+from . import brief_service, document_service
 
 
 def _task_title_map() -> dict[int, str]:
@@ -61,6 +66,16 @@ def generate_draft(task: Task, draft_type: str, source_name: str = "") -> Path:
         Output(task_id=task.task_id, output_type=f"docx:{draft_type}", file_path=str(path))
     )
     return path
+
+
+def export_weekly_brief(reference=None) -> tuple[Path, Path]:
+    """Build the weekly brief and export both DOCX and Excel. Returns paths."""
+    brief = brief_service.build_weekly_brief(reference)
+    docx_path = brief_generator.generate_brief_docx(brief)
+    xlsx_path = brief_generator.generate_brief_excel(brief)
+    db.insert_output(Output(task_id=None, output_type="docx:brief", file_path=str(docx_path)))
+    db.insert_output(Output(task_id=None, output_type="excel:brief", file_path=str(xlsx_path)))
+    return docx_path, xlsx_path
 
 
 def list_outputs() -> list[Output]:

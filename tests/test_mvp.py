@@ -28,7 +28,12 @@ from schoolops.extractors import (  # noqa: E402
     ocr_extractor,
     pdf_extractor,
 )
-from schoolops.generators import docx_generator, excel_generator, handover_generator  # noqa: E402
+from schoolops.generators import (  # noqa: E402
+    brief_generator,
+    docx_generator,
+    excel_generator,
+    handover_generator,
+)
 from schoolops.models import Budget, HandoverNote, Task  # noqa: E402
 from schoolops.utils import date_utils, privacy_utils  # noqa: E402
 
@@ -568,6 +573,99 @@ def test_evidence_persisted_on_task(tmp_path):
     loaded = db.get_task(task.task_id, db_file)
     assert loaded.evidence.get("마감일") == "제출일: 2026. 5. 16."
     assert loaded.evidence.get("담당") == "담당: 연구부"
+
+
+# ── New tests: weekly action brief ───────────────────────────────────────
+
+def _seed_brief_db(db_file):
+    from schoolops import database as db
+    from schoolops.models import Document
+
+    db.init_db(db_file)
+    doc_id = db.insert_document(Document(title="공문", source_type="txt", text=""), db_file)
+    # overdue task
+    t1 = Task(title="지난 마감 보고", category="보고", document_id=doc_id,
+              due_date="2026-03-10", owner="교무부", risk_level="high")
+    t1.task_id = db.insert_task(t1, db_file)
+    # due-this-week task with a pending-evidence budget
+    t2 = Task(title="예산 정산", category="예산", document_id=doc_id,
+              due_date="2026-03-22", owner="행정실", risk_level="high",
+              required_outputs=["정산서"])
+    t2.task_id = db.insert_task(t2, db_file)
+    db.insert_budget(Budget(task_id=t2.task_id, item="비품", total=50000,
+                            evidence_required="영수증 필요"), db_file)
+    # privacy review task, no date
+    t3 = Task(title="명단 제출", category="연수", document_id=doc_id,
+              due_date=None, owner="연구부", required_outputs=["명단"],
+              privacy_warning="개인정보 키워드: 명단")
+    t3.task_id = db.insert_task(t3, db_file)
+    return db_file
+
+
+def test_weekly_brief_buckets(tmp_path):
+    from schoolops import database as db
+    from schoolops.services import brief_service
+
+    db_file = _seed_brief_db(tmp_path / "brief.db")
+    # Point queries at the seeded DB.
+    orig = db.DB_PATH
+    db.DB_PATH = db_file
+    try:
+        brief = brief_service.build_weekly_brief(_dt.date(2026, 3, 20))
+    finally:
+        db.DB_PATH = orig
+
+    assert any(t.title == "지난 마감 보고" for t in brief.overdue)
+    assert any(t.title == "예산 정산" for t in brief.due_this_week)
+    assert len(brief.high_risk) == 2
+    assert len(brief.evidence_pending) == 1
+    assert brief.evidence_pending[0].total == 50000
+    assert any(t.title == "명단 제출" for t in brief.needs_review)
+    assert brief.action_count >= 3
+
+
+def test_weekly_brief_exports(tmp_path):
+    from schoolops.services.brief_service import EvidencePending, WeeklyBrief
+
+    brief = WeeklyBrief(
+        reference_date=_dt.date(2026, 3, 20),
+        due_this_week=[Task(title="이번주 업무", category="보고", due_date="2026-03-22",
+                            owner="교무부", task_id=1)],
+        overdue=[Task(title="경과 업무", category="보고", due_date="2026-03-10", task_id=2)],
+        high_risk=[],
+        evidence_pending=[EvidencePending(
+            task=Task(title="예산 업무", category="예산", task_id=3),
+            budgets=[Budget(task_id=3, item="비품", total=50000,
+                            evidence_required="영수증")],
+        )],
+        needs_review=[Task(title="검토 업무", category="연수", task_id=4,
+                           privacy_warning="개인정보")],
+    )
+    docx_path = brief_generator.generate_brief_docx(brief, output_dir=tmp_path)
+    xlsx_path = brief_generator.generate_brief_excel(brief, output_dir=tmp_path)
+    assert docx_path.exists() and docx_path.stat().st_size > 0
+    assert xlsx_path.exists() and xlsx_path.stat().st_size > 0
+
+    import docx
+    full = "\n".join(p.text for p in docx.Document(str(docx_path)).paragraphs)
+    assert "주간 업무 브리핑" in full
+    assert "교사" in full  # teacher-review note present
+
+
+def test_weekly_brief_empty(tmp_path):
+    from schoolops import database as db
+    from schoolops.services import brief_service
+
+    db_file = tmp_path / "empty_brief.db"
+    db.init_db(db_file)
+    orig = db.DB_PATH
+    db.DB_PATH = db_file
+    try:
+        brief = brief_service.build_weekly_brief(_dt.date(2026, 3, 20))
+    finally:
+        db.DB_PATH = orig
+    assert brief.is_empty
+    assert brief.action_count == 0
 
 
 if __name__ == "__main__":
