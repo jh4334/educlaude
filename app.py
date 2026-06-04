@@ -122,6 +122,52 @@ def render_task_card(task, source_map: dict[int, str]) -> None:
             unsafe_allow_html=True,
         )
 
+    render_budget_panel(task)
+
+
+def render_budget_panel(task) -> None:
+    """Show auto-extracted budget lines for a task, if any."""
+    if not task.task_id:
+        return
+    summary = export_service.get_budget_summary(task.task_id)
+    if summary["count"] == 0:
+        return
+
+    total_fmt = f"{summary['total']:,.0f}"
+    items_html = "".join(
+        f'<tr><td>{html.escape(b.item)}</td>'
+        f'<td style="text-align:right">{b.unit_price:,.0f}원</td>'
+        f'<td style="text-align:right">{b.quantity:g}</td>'
+        f'<td style="text-align:right">{b.total:,.0f}원</td>'
+        f'<td><span class="schoolops-badge '
+        f'schoolops-badge-{"high" if b.evidence_status == "미확인" else "low"}">'
+        f'{html.escape(b.evidence_status)}</span></td></tr>'
+        for b in summary["items"]
+    )
+    evidence_warning = (
+        '<div class="schoolops-warning" style="margin-top:.4rem">증빙 미확인 항목이 있습니다 — '
+        '영수증·사진 등 증빙을 확보하세요.</div>' if summary["needs_evidence"] else ""
+    )
+    st.markdown(
+        f"""<div class="schoolops-card" style="margin-top:.3rem">
+        <div class="schoolops-kv"><span class="k">예산 내역 (자동 추출 {summary["count"]}건 · 합계 {total_fmt}원)</span></div>
+        <table style="width:100%;border-collapse:collapse;font-size:.88rem;margin:.4rem 0">
+        <thead><tr style="color:#87867f;font-size:.75rem">
+        <th style="text-align:left">품목</th><th style="text-align:right">단가</th>
+        <th style="text-align:right">수량</th><th style="text-align:right">합계</th>
+        <th>증빙</th></tr></thead><tbody>{items_html}</tbody></table>
+        {evidence_warning}
+        </div>""",
+        unsafe_allow_html=True,
+    )
+
+    # Evidence status toggle buttons
+    for b in summary["items"]:
+        if b.evidence_status == "미확인" and b.budget_id:
+            if st.button(f"✓ 증빙 확인됨: {b.item[:20]}", key=f"ev_{b.budget_id}"):
+                db.update_budget_evidence(b.budget_id, "확인됨")
+                st.rerun()
+
 
 def render_action_panel(task, source_map: dict[int, str]) -> None:
     source = source_map.get(task.document_id or -1, "")
@@ -338,6 +384,13 @@ def page_calendar() -> None:
         (c3, "D-Day 체크리스트 생성", "dday"),
         (c4, "업무위험도목록 생성", "risk"),
     ]
+    budgets = db.get_all_budgets()
+    if budgets:
+        st.markdown('<div class="schoolops-muted" style="margin-top:.5rem">'
+                    f'예산 내역 {len(budgets)}건이 추출되어 있습니다.</div>', unsafe_allow_html=True)
+        if st.button("예산집행내역 엑셀 생성", key="xl_budget"):
+            path = export_service.export_single_excel("budget")
+            st.success(f"생성됨: {Path(path).name}")
     for col, label, kind in export_buttons:
         with col:
             if st.button(label, key=f"xl_{kind}"):
@@ -448,54 +501,110 @@ def page_find_last_year() -> None:
 
 
 def page_handover() -> None:
-    page_header("인수인계", "완료된 업무를 목적·시기·절차·관련파일·유의사항·내년 팁이 담긴 인계서 초안으로 만듭니다.")
+    page_header("인수인계", "업무 인계서를 만들고, 연도별 인계서 아카이브를 검색합니다.")
     tasks = task_service.all_tasks()
-    if not tasks:
-        st.info("업무가 없습니다. 먼저 공문을 분석하세요.")
-        return
 
-    source_map = document_service.source_name_map()
-    completed = task_service.completed_tasks()
-    st.markdown(
-        f'<div class="schoolops-muted">완료 처리된 업무 {len(completed)}건 — '
-        '완료가 아니어도 인계서 초안을 만들 수 있습니다.</div>', unsafe_allow_html=True)
+    tab_new, tab_archive = st.tabs(["인계서 초안 만들기", "다년도 아카이브 / 검색"])
 
-    options = {f"{t.title}  ·  {t.status}": t for t in tasks}
-    chosen = st.selectbox("인계서를 만들 업무 선택", list(options.keys()))
-    task = options[chosen]
-    source = source_map.get(task.document_id or -1, "")
+    # ── Tab 1: Create new handover draft ────────────────────────────────
+    with tab_new:
+        if not tasks:
+            st.info("업무가 없습니다. 먼저 공문을 분석하세요.")
+        else:
+            source_map = document_service.source_name_map()
+            completed = task_service.completed_tasks()
+            st.markdown(
+                f'<div class="schoolops-muted">완료 처리된 업무 {len(completed)}건 — '
+                '완료가 아니어도 인계서 초안을 만들 수 있습니다.</div>', unsafe_allow_html=True)
 
-    from schoolops.generators import handover_generator
-    note = handover_generator.build_handover_note(task, related_files=source)
-    st.markdown(
-        f"""<div class="schoolops-card">
-        <div class="schoolops-kv"><span class="k">목적</span><br><span class="v">{html.escape(note.purpose)}</span></div>
-        <div class="schoolops-kv"><span class="k">연간 시기</span><br><span class="v">{html.escape(note.yearly_timing)}</span></div>
-        <div class="schoolops-kv"><span class="k">유의사항 / 자주 하는 실수</span><br><span class="v">{html.escape(note.caution_points)}</span></div>
-        <div class="schoolops-kv"><span class="k">내년 담당자 팁</span><br><span class="v">{html.escape(note.next_year_tips)}</span></div>
-        </div>""",
-        unsafe_allow_html=True,
-    )
+            options = {f"{t.title}  ·  {t.status}": t for t in tasks}
+            chosen = st.selectbox("인계서를 만들 업무 선택", list(options.keys()))
+            task = options[chosen]
+            source = source_map.get(task.document_id or -1, "")
 
-    c1, c2 = st.columns(2)
-    with c1:
-        if st.button("인계서 DB에 저장", key="save_handover"):
-            export_service.save_handover(task, source)
-            st.success("인수인계 메모를 저장했습니다.")
-    with c2:
-        if st.button("인수인계서 초안(DOCX) 생성", type="primary", key="gen_handover"):
-            path = export_service.generate_draft(task, "handover", source)
-            st.session_state["handover_path"] = str(path)
-            st.success(f"생성됨: {Path(path).name}")
-
-    last = st.session_state.get("handover_path")
-    if last and Path(last).exists():
-        with open(last, "rb") as fh:
-            st.download_button(
-                f"⬇ {Path(last).name} 내려받기", fh.read(), file_name=Path(last).name,
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                key="dl_handover",
+            from schoolops.generators import handover_generator
+            note = handover_generator.build_handover_note(task, related_files=source)
+            st.markdown(
+                f"""<div class="schoolops-card">
+                <div style="font-family:Georgia,serif;font-size:1.1rem;margin-bottom:.5rem">
+                {html.escape(task.title)}
+                <span class="schoolops-badge schoolops-badge-cat">{note.year}년도</span></div>
+                <div class="schoolops-kv"><span class="k">목적</span><br>
+                    <span class="v">{html.escape(note.purpose)}</span></div>
+                <div class="schoolops-kv"><span class="k">연간 시기</span><br>
+                    <span class="v">{html.escape(note.yearly_timing)}</span></div>
+                <div class="schoolops-kv"><span class="k">추진 절차</span><br>
+                    <span class="v" style="white-space:pre-line">{html.escape(note.procedure)}</span></div>
+                <div class="schoolops-kv"><span class="k">유의사항 / 자주 하는 실수</span><br>
+                    <span class="v" style="white-space:pre-line">{html.escape(note.caution_points)}</span></div>
+                <div class="schoolops-kv"><span class="k">내년 담당자 팁</span><br>
+                    <span class="v">{html.escape(note.next_year_tips)}</span></div>
+                </div>""",
+                unsafe_allow_html=True,
             )
+
+            c1, c2 = st.columns(2)
+            with c1:
+                if st.button("인계서 DB에 저장", key="save_handover"):
+                    export_service.save_handover(task, source)
+                    st.success(f"{note.year}년도 인수인계 메모가 저장되었습니다.")
+            with c2:
+                if st.button("인수인계서 초안(DOCX) 생성", type="primary", key="gen_handover"):
+                    path = export_service.generate_draft(task, "handover", source)
+                    st.session_state["handover_path"] = str(path)
+                    st.success(f"생성됨: {Path(path).name}")
+
+            last = st.session_state.get("handover_path")
+            if last and Path(last).exists():
+                with open(last, "rb") as fh:
+                    st.download_button(
+                        f"⬇ {Path(last).name} 내려받기", fh.read(), file_name=Path(last).name,
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        key="dl_handover",
+                    )
+
+    # ── Tab 2: Multi-year archive + search ─────────────────────────────
+    with tab_archive:
+        st.markdown('<div class="schoolops-section-title">다년도 인수인계 아카이브</div>',
+                    unsafe_allow_html=True)
+
+        years = db.get_handover_years()
+        col_f1, col_f2 = st.columns([1, 2])
+        with col_f1:
+            year_options = ["전체"] + [str(y) for y in years]
+            sel_year = st.selectbox("연도 필터", year_options, key="ho_year")
+        with col_f2:
+            kw = st.text_input("키워드 검색 (목적·유의사항·팁)", key="ho_kw",
+                               placeholder="예: 예산 정산, 과학의 날, 명단 동의서")
+
+        filter_year = None if sel_year == "전체" else int(sel_year)
+        notes = db.get_handover_notes(year=filter_year, keyword=kw.strip() or None)
+
+        if not notes:
+            st.info("저장된 인수인계 메모가 없습니다. '인계서 초안 만들기' 탭에서 저장하세요.")
+        else:
+            st.markdown(f'<div class="schoolops-muted">검색 결과 {len(notes)}건</div>',
+                        unsafe_allow_html=True)
+            for note in notes:
+                year_lbl = str(note.year) + "년도" if note.year else "연도 미상"
+                with st.expander(f"{year_lbl}  ·  {note.purpose[:50]}"):
+                    st.markdown(
+                        f"""<div class="schoolops-card">
+                        <div class="schoolops-kv"><span class="k">연간 시기</span><br>
+                            <span class="v">{html.escape(note.yearly_timing)}</span></div>
+                        <div class="schoolops-kv"><span class="k">추진 절차</span><br>
+                            <span class="v" style="white-space:pre-line">{html.escape(note.procedure or '기록 없음')}</span></div>
+                        <div class="schoolops-kv"><span class="k">유의사항</span><br>
+                            <span class="v" style="white-space:pre-line">{html.escape(note.caution_points)}</span></div>
+                        <div class="schoolops-kv"><span class="k">내년 팁</span><br>
+                            <span class="v">{html.escape(note.next_year_tips)}</span></div>
+                        <div class="schoolops-kv"><span class="k">관련 파일</span><br>
+                            <span class="schoolops-file-path">{html.escape(note.related_files)}</span></div>
+                        <div class="schoolops-muted" style="margin-top:.4rem">
+                            저장일: {note.created_at[:10] if note.created_at else '-'}</div>
+                        </div>""",
+                        unsafe_allow_html=True,
+                    )
 
 
 def page_settings() -> None:

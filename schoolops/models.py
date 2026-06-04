@@ -70,11 +70,13 @@ class Budget:
     task_id: int
     item: str
     budget_id: int | None = None
+    document_id: int | None = None
     unit_price: float = 0.0
     quantity: float = 0.0
     total: float = 0.0
     budget_line: str = ""
     evidence_required: str = ""
+    evidence_status: str = "미확인"  # 미확인 / 확인됨 / 제출완료
 
 
 @dataclass
@@ -92,8 +94,10 @@ class HandoverNote:
     task_id: int
     purpose: str
     handover_id: int | None = None
+    year: int | None = None       # 업무 연도 (for multi-year archive)
     yearly_timing: str = ""
     caution_points: str = ""
     related_files: str = ""
     next_year_tips: str = ""
+    procedure: str = ""           # step-by-step procedure text
     created_at: str = field(default_factory=_now)

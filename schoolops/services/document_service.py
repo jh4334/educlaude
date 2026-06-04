@@ -10,9 +10,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import database as db
-from ..analyzers import rule_based_analyzer, risk_detector
+from ..analyzers import budget_extractor, rule_based_analyzer, risk_detector
 from ..extractors import folder_loader
-from ..models import Document, Task
+from ..models import Budget, Document, Task
 from ..utils import date_utils
 
 
@@ -79,6 +79,21 @@ def _ingest_one(result: folder_loader.ExtractResult) -> IngestItem:
         privacy_warning=privacy_warning,
     )
     task_id = db.insert_task(task)
+
+    # Auto-fill budget lines from the document text.
+    budget_lines = budget_extractor.extract_budget_lines(result.text)
+    for bl in budget_lines:
+        db.insert_budget(Budget(
+            task_id=task_id,
+            document_id=document_id,
+            item=bl.item,
+            unit_price=bl.unit_price,
+            quantity=bl.quantity,
+            total=bl.total,
+            budget_line=bl.budget_line,
+            evidence_required=bl.evidence_required,
+            evidence_status="미확인",
+        ))
 
     return IngestItem(
         file_name=result.name, ok=True, document_id=document_id, task_id=task_id,

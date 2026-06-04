@@ -1,22 +1,28 @@
-"""Minimal tests for the SchoolOps Copilot MVP.
+"""Tests for the SchoolOps Copilot MVP.
 
 Run with:  python3 -m pytest -q   (or  python3 tests/test_mvp.py)
-Tests cover: sample extraction, deadline extraction, required-output
-extraction, privacy detection, Excel generation, and DOCX generation.
+
+Covers:
+  - Sample extraction, deadline, required-output, privacy, risk
+  - Budget auto-extraction (new)
+  - SQLite DB roundtrip (new)
+  - Handover note generation with year/procedure (new)
+  - Excel (incl. budget sheet) and DOCX generation
 """
 from __future__ import annotations
 
 import datetime as _dt
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from schoolops.analyzers import rule_based_analyzer, risk_detector  # noqa: E402
+from schoolops.analyzers import budget_extractor, rule_based_analyzer, risk_detector  # noqa: E402
 from schoolops.extractors import folder_loader  # noqa: E402
-from schoolops.generators import docx_generator, excel_generator  # noqa: E402
-from schoolops.models import Task  # noqa: E402
+from schoolops.generators import docx_generator, excel_generator, handover_generator  # noqa: E402
+from schoolops.models import Budget, HandoverNote, Task  # noqa: E402
 from schoolops.utils import date_utils, privacy_utils  # noqa: E402
 
 REF = _dt.date(2026, 3, 1)
@@ -108,9 +114,173 @@ def test_docx_generation(tmp_path):
     assert "교사" in full
 
 
-if __name__ == "__main__":
-    import tempfile
+# ── New tests: budget extraction ─────────────────────────────────────────
 
+def test_budget_extraction_pattern_a():
+    """Explicit unit × quantity = total pattern."""
+    text = "실험 키트 단가 12,000원 × 수량 60개 = 720,000원"
+    lines = budget_extractor.extract_budget_lines(text)
+    assert len(lines) == 1
+    b = lines[0]
+    assert b.item.strip()
+    assert b.unit_price == 12000.0
+    assert b.quantity == 60.0
+    assert b.total == 720000.0
+
+
+def test_budget_extraction_pattern_b():
+    """Standalone amount line."""
+    text = "- 현수막 제작 150,000원\n- 소프트웨어 라이선스 지출 1,200,000원"
+    lines = budget_extractor.extract_budget_lines(text)
+    assert len(lines) == 2
+    totals = {b.item.strip(): b.total for b in lines}
+    assert any(v == 150000.0 for v in totals.values()), totals
+    assert any(v == 1200000.0 for v in totals.values()), totals
+
+
+def test_budget_extraction_evidence_hint():
+    text = "태블릿 350,000원 × 20대 = 7,000,000원. 증빙 영수증 반드시 첨부."
+    lines = budget_extractor.extract_budget_lines(text)
+    assert lines
+    assert "증빙" in lines[0].evidence_required
+
+
+def test_budget_extraction_sample_notice():
+    """Run against the actual sample notice with budget lines."""
+    results = folder_loader.load_sample_data()
+    budget_results = []
+    for r in results:
+        if r.ok:
+            budget_results.extend(budget_extractor.extract_budget_lines(r.text))
+    # Samples 01 and 02 both have budget lines.
+    assert len(budget_results) >= 2, f"Got {len(budget_results)} budget lines"
+    assert any(b.total > 0 for b in budget_results)
+
+
+def test_budget_excel_generation(tmp_path):
+    budgets = [
+        Budget(task_id=1, item="실험 키트", unit_price=12000, quantity=60, total=720000,
+               budget_line="실험 키트 단가 12,000원 × 60개", evidence_required="증빙 필요"),
+        Budget(task_id=1, item="현수막", unit_price=150000, quantity=1, total=150000,
+               budget_line="현수막 제작 150,000원", evidence_required="확인 필요"),
+    ]
+    path = excel_generator.generate_budget_sheet(
+        budgets, {1: "과학의 날 행사"}, output_dir=tmp_path
+    )
+    assert path.exists() and path.stat().st_size > 0
+    assert path.name == "예산집행내역.xlsx"
+
+
+# ── New tests: SQLite DB roundtrip ────────────────────────────────────────
+
+def test_db_roundtrip(tmp_path):
+    """Insert document + task + budget, retrieve, and verify."""
+    from schoolops import database as db
+    from schoolops.models import Document
+
+    db_file = tmp_path / "test.db"
+    db.init_db(db_file)
+
+    doc = Document(title="테스트 공문", source_type="txt", text="내용")
+    doc_id = db.insert_document(doc, db_file)
+    assert doc_id > 0
+
+    task = Task(title="테스트 업무", category="행사", document_id=doc_id,
+                due_date="2026-05-01", owner="연구부",
+                required_outputs=["계획서", "사진"], risk_level="medium")
+    task_id = db.insert_task(task, db_file)
+    assert task_id > 0
+
+    retrieved = db.get_task(task_id, db_file)
+    assert retrieved.title == "테스트 업무"
+    assert retrieved.required_outputs == ["계획서", "사진"]
+    assert retrieved.owner == "연구부"
+
+    budget = Budget(task_id=task_id, document_id=doc_id, item="실험 키트",
+                    unit_price=12000, quantity=60, total=720000)
+    bid = db.insert_budget(budget, db_file)
+    assert bid > 0
+
+    budgets = db.get_budgets_for_task(task_id, db_file)
+    assert len(budgets) == 1
+    assert budgets[0].total == 720000.0
+
+    db.update_task_status(task_id, "완료", db_file)
+    updated = db.get_task(task_id, db_file)
+    assert updated.status == "완료"
+
+
+def test_db_budget_evidence_update(tmp_path):
+    """Evidence status toggle roundtrip."""
+    from schoolops import database as db
+    from schoolops.models import Document
+
+    db_file = tmp_path / "ev_test.db"
+    db.init_db(db_file)
+    doc_id = db.insert_document(Document(title="공문", source_type="txt", text=""), db_file)
+    task_id = db.insert_task(Task(title="업무", category="예산", document_id=doc_id), db_file)
+    bid = db.insert_budget(Budget(task_id=task_id, item="품목", total=100000), db_file)
+
+    budgets = db.get_budgets_for_task(task_id, db_file)
+    assert budgets[0].evidence_status == "미확인"
+
+    db.update_budget_evidence(bid, "확인됨", db_file)
+    budgets2 = db.get_budgets_for_task(task_id, db_file)
+    assert budgets2[0].evidence_status == "확인됨"
+
+
+# ── New tests: handover note generation ──────────────────────────────────
+
+def test_handover_note_has_year_and_procedure():
+    task = Task(title="과학의 날", category="행사", due_date="2026-04-21",
+                task_id=1, owner="정보부", required_outputs=["결과보고서", "사진"])
+    note = handover_generator.build_handover_note(task)
+    assert note.year == 2026, f"year={note.year}"
+    assert note.procedure and "①" in note.procedure
+    assert "전년도" in note.next_year_tips
+
+
+def test_handover_db_roundtrip_with_year(tmp_path):
+    from schoolops import database as db
+    from schoolops.models import Document
+
+    db_file = tmp_path / "ho_test.db"
+    db.init_db(db_file)
+    doc_id = db.insert_document(Document(title="공문", source_type="txt", text=""), db_file)
+    task = Task(title="과학의 날", category="행사", due_date="2026-04-21", document_id=doc_id)
+    task.task_id = db.insert_task(task, db_file)
+    note = handover_generator.build_handover_note(task)
+    note_id = db.insert_handover(note, db_file)
+    assert note_id > 0
+
+    # Retrieve by year
+    notes_2026 = db.get_handover_notes(year=2026, db_path=db_file)
+    assert any(n.year == 2026 for n in notes_2026)
+    # Keyword search
+    notes_kw = db.get_handover_notes(keyword="과학", db_path=db_file)
+    assert len(notes_kw) >= 1
+
+
+def test_handover_years_list(tmp_path):
+    from schoolops import database as db
+    from schoolops.models import Document
+
+    db_file = tmp_path / "years_test.db"
+    db.init_db(db_file)
+    doc_id = db.insert_document(Document(title="공문", source_type="txt", text=""), db_file)
+
+    for year, due in [(2025, "2025-04-20"), (2026, "2026-04-21")]:
+        t = Task(title=f"{year} 행사", category="행사", due_date=due, document_id=doc_id)
+        t.task_id = db.insert_task(t, db_file)
+        n = handover_generator.build_handover_note(t)
+        db.insert_handover(n, db_file)
+
+    years = db.get_handover_years(db_file)
+    assert 2026 in years and 2025 in years
+    assert years == sorted(years, reverse=True)
+
+
+if __name__ == "__main__":
     failures = 0
     tmp = Path(tempfile.mkdtemp())
     for name, fn in sorted(globals().items()):

@@ -55,12 +55,14 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS budgets (
     budget_id         INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id           INTEGER,
+    document_id       INTEGER,
     item              TEXT,
     unit_price        REAL DEFAULT 0,
     quantity          REAL DEFAULT 0,
     total             REAL DEFAULT 0,
     budget_line       TEXT,
     evidence_required TEXT,
+    evidence_status   TEXT DEFAULT '미확인',
     FOREIGN KEY (task_id) REFERENCES tasks(task_id)
 );
 
@@ -75,17 +77,28 @@ CREATE TABLE IF NOT EXISTS outputs (
 );
 
 CREATE TABLE IF NOT EXISTS handover_notes (
-    handover_id    INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id        INTEGER,
-    purpose        TEXT,
-    yearly_timing  TEXT,
-    caution_points TEXT,
-    related_files  TEXT,
-    next_year_tips TEXT,
-    created_at     TEXT,
+    handover_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id          INTEGER,
+    year             INTEGER,
+    purpose          TEXT,
+    yearly_timing    TEXT,
+    caution_points   TEXT,
+    related_files    TEXT,
+    next_year_tips   TEXT,
+    procedure        TEXT,
+    created_at       TEXT,
     FOREIGN KEY (task_id) REFERENCES tasks(task_id)
 );
 """
+
+# Columns added after initial release — migrated via ALTER TABLE so existing
+# databases are upgraded transparently.
+_MIGRATIONS = [
+    ("budgets",        "document_id",     "INTEGER"),
+    ("budgets",        "evidence_status",  "TEXT DEFAULT '미확인'"),
+    ("handover_notes", "year",             "INTEGER"),
+    ("handover_notes", "procedure",        "TEXT"),
+]
 
 
 @contextmanager
@@ -106,9 +119,21 @@ def get_connection(db_path: Path | str | None = None) -> Iterator[sqlite3.Connec
 
 
 def init_db(db_path: Path | str | None = None) -> None:
-    """Create all tables if they do not yet exist."""
+    """Create all tables and apply column migrations."""
     with get_connection(db_path) as conn:
         conn.executescript(_SCHEMA)
+        _apply_migrations(conn)
+
+
+def _apply_migrations(conn: sqlite3.Connection) -> None:
+    """Add new columns to existing tables without losing data."""
+    for table, column, col_type in _MIGRATIONS:
+        existing = {
+            row[1]
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
 
 
 # --- Documents -----------------------------------------------------------
@@ -231,30 +256,53 @@ def insert_budget(budget: Budget, db_path: Path | str | None = None) -> int:
     with get_connection(db_path) as conn:
         cur = conn.execute(
             """INSERT INTO budgets
-               (task_id, item, unit_price, quantity, total, budget_line,
-                evidence_required)
-               VALUES (?,?,?,?,?,?,?)""",
+               (task_id, document_id, item, unit_price, quantity, total,
+                budget_line, evidence_required, evidence_status)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
             (
-                budget.task_id, budget.item, budget.unit_price, budget.quantity,
-                budget.total, budget.budget_line, budget.evidence_required,
+                budget.task_id, budget.document_id, budget.item,
+                budget.unit_price, budget.quantity, budget.total,
+                budget.budget_line, budget.evidence_required,
+                budget.evidence_status,
             ),
         )
         return int(cur.lastrowid)
 
 
+def update_budget_evidence(budget_id: int, status: str, db_path: Path | str | None = None) -> None:
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE budgets SET evidence_status=? WHERE budget_id=?",
+            (status, budget_id),
+        )
+
+
 def get_budgets_for_task(task_id: int, db_path: Path | str | None = None) -> list[Budget]:
     with get_connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT * FROM budgets WHERE task_id=?", (task_id,)
+            "SELECT * FROM budgets WHERE task_id=? ORDER BY budget_id", (task_id,)
         ).fetchall()
-    return [
-        Budget(
-            budget_id=r["budget_id"], task_id=r["task_id"], item=r["item"],
-            unit_price=r["unit_price"], quantity=r["quantity"], total=r["total"],
-            budget_line=r["budget_line"], evidence_required=r["evidence_required"],
-        )
-        for r in rows
-    ]
+    return [_row_to_budget(r) for r in rows]
+
+
+def get_all_budgets(db_path: Path | str | None = None) -> list[Budget]:
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM budgets ORDER BY task_id, budget_id"
+        ).fetchall()
+    return [_row_to_budget(r) for r in rows]
+
+
+def _row_to_budget(r: sqlite3.Row) -> Budget:
+    return Budget(
+        budget_id=r["budget_id"], task_id=r["task_id"],
+        document_id=r["document_id"] if "document_id" in r.keys() else None,
+        item=r["item"],
+        unit_price=r["unit_price"] or 0.0, quantity=r["quantity"] or 0.0,
+        total=r["total"] or 0.0, budget_line=r["budget_line"] or "",
+        evidence_required=r["evidence_required"] or "",
+        evidence_status=r["evidence_status"] if "evidence_status" in r.keys() else "미확인",
+    )
 
 
 # --- Outputs -------------------------------------------------------------
@@ -290,29 +338,66 @@ def insert_handover(note: HandoverNote, db_path: Path | str | None = None) -> in
     with get_connection(db_path) as conn:
         cur = conn.execute(
             """INSERT INTO handover_notes
-               (task_id, purpose, yearly_timing, caution_points,
-                related_files, next_year_tips, created_at)
-               VALUES (?,?,?,?,?,?,?)""",
-            (note.task_id, note.purpose, note.yearly_timing, note.caution_points,
-             note.related_files, note.next_year_tips, note.created_at),
+               (task_id, year, purpose, yearly_timing, caution_points,
+                related_files, next_year_tips, procedure, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (
+                note.task_id, note.year, note.purpose, note.yearly_timing,
+                note.caution_points, note.related_files, note.next_year_tips,
+                note.procedure, note.created_at,
+            ),
         )
         return int(cur.lastrowid)
 
 
-def get_handover_notes(db_path: Path | str | None = None) -> list[HandoverNote]:
+def get_handover_notes(
+    year: int | None = None,
+    keyword: str | None = None,
+    db_path: Path | str | None = None,
+) -> list[HandoverNote]:
+    """Retrieve handover notes with optional year and keyword filters."""
+    with get_connection(db_path) as conn:
+        clauses: list[str] = []
+        params: list = []
+        if year is not None:
+            clauses.append("year = ?")
+            params.append(year)
+        if keyword:
+            kw = f"%{keyword}%"
+            clauses.append(
+                "(purpose LIKE ? OR caution_points LIKE ? OR next_year_tips LIKE ? OR yearly_timing LIKE ?)"
+            )
+            params.extend([kw, kw, kw, kw])
+        where = "WHERE " + " AND ".join(clauses) if clauses else ""
+        rows = conn.execute(
+            f"SELECT * FROM handover_notes {where} ORDER BY year DESC, created_at DESC",
+            params,
+        ).fetchall()
+    return [_row_to_handover(r) for r in rows]
+
+
+def get_handover_years(db_path: Path | str | None = None) -> list[int]:
+    """Distinct years for which handover notes exist, descending."""
     with get_connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT * FROM handover_notes ORDER BY created_at DESC"
+            "SELECT DISTINCT year FROM handover_notes WHERE year IS NOT NULL ORDER BY year DESC"
         ).fetchall()
-    return [
-        HandoverNote(
-            handover_id=r["handover_id"], task_id=r["task_id"], purpose=r["purpose"],
-            yearly_timing=r["yearly_timing"], caution_points=r["caution_points"],
-            related_files=r["related_files"], next_year_tips=r["next_year_tips"],
-            created_at=r["created_at"],
-        )
-        for r in rows
-    ]
+    return [r[0] for r in rows]
+
+
+def _row_to_handover(r: sqlite3.Row) -> HandoverNote:
+    keys = r.keys()
+    return HandoverNote(
+        handover_id=r["handover_id"], task_id=r["task_id"],
+        year=r["year"] if "year" in keys else None,
+        purpose=r["purpose"] or "",
+        yearly_timing=r["yearly_timing"] or "",
+        caution_points=r["caution_points"] or "",
+        related_files=r["related_files"] or "",
+        next_year_tips=r["next_year_tips"] or "",
+        procedure=r["procedure"] if "procedure" in keys else "",
+        created_at=r["created_at"] or "",
+    )
 
 
 def reset_db(db_path: Path | str | None = None) -> None:

@@ -14,7 +14,7 @@ import datetime as _dt
 from pathlib import Path
 
 from ..config import OUTPUT_DIR
-from ..models import Task
+from ..models import Budget, Task
 from ..utils import date_utils
 
 _HEADERS = [
@@ -214,14 +214,71 @@ def generate_risk_list(
     return path
 
 
+def generate_budget_sheet(
+    budgets: list[Budget],
+    task_map: dict[int, str] | None = None,
+    output_dir: Path | None = None,
+) -> Path:
+    """예산집행내역.xlsx — all parsed budget lines, with evidence status."""
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    out_dir = output_dir or OUTPUT_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    task_map = task_map or {}
+
+    wb = _new_workbook()
+    ws = wb.active
+    ws.title = "예산집행내역"
+
+    headers = ["업무명", "품목", "단가(원)", "수량", "합계(원)", "산출내역", "증빙 요구사항", "증빙 상태"]
+    fill = PatternFill("solid", fgColor="30302E")
+    font = Font(bold=True, color="FAF9F5", name="Malgun Gothic")
+    for col, title in enumerate(headers, start=1):
+        cell = ws.cell(row=1, column=col, value=title)
+        cell.fill = fill
+        cell.font = font
+        cell.alignment = Alignment(horizontal="center")
+    ws.freeze_panes = "A2"
+
+    total_sum = 0.0
+    for b in budgets:
+        ws.append([
+            task_map.get(b.task_id or -1, f"업무 #{b.task_id}"),
+            b.item, b.unit_price, b.quantity, b.total,
+            b.budget_line or "-", b.evidence_required or "확인 필요",
+            b.evidence_status or "미확인",
+        ])
+        total_sum += b.total or 0.0
+
+    # Summary row
+    ws.append(["", "합계", "", "", total_sum, "", "", ""])
+    from openpyxl.utils import get_column_letter
+    for col in [3, 4, 5]:
+        ws.column_dimensions[get_column_letter(col)].number_format = "#,##0"
+
+    widths = [28, 22, 14, 10, 16, 34, 22, 10]
+    from openpyxl.utils import get_column_letter as gcl
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[gcl(i)].width = w
+
+    path = out_dir / "예산집행내역.xlsx"
+    wb.save(path)
+    return path
+
+
 def generate_all(
     tasks: list[Task], source_map: dict[int, str] | None = None,
     output_dir: Path | None = None,
+    budgets: list[Budget] | None = None,
+    task_map: dict[int, str] | None = None,
 ) -> list[Path]:
-    """Generate all four Excel artifacts and return their paths."""
-    return [
+    """Generate all Excel artifacts and return their paths."""
+    paths = [
         generate_annual_calendar(tasks, source_map, output_dir),
         generate_monthly_table(tasks, source_map, output_dir),
         generate_dday_checklist(tasks, source_map, output_dir),
         generate_risk_list(tasks, source_map, output_dir),
     ]
+    if budgets:
+        paths.append(generate_budget_sheet(budgets, task_map, output_dir))
+    return paths
