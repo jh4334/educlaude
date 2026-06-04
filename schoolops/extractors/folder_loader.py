@@ -53,11 +53,13 @@ def extract_file(path: str | Path) -> ExtractResult:
         return ExtractResult(path, source_type, text or "", False,
                              "텍스트가 비어 있습니다(스캔 이미지일 수 있음).")
 
-    # Extractors return a bracketed sentinel (e.g. "[PDF 텍스트 추출 실패: ...]")
-    # when a backend is missing or the file is corrupt. Treat these as failures
-    # so they surface as review-required notes instead of fake documents.
+    # Extractors return a bracketed sentinel (e.g. "[PDF 텍스트 추출 실패: ...]"
+    # or "[OCR 사용 불가: ...]") when a backend is missing, a file is corrupt,
+    # or a scanned PDF can't be read. Treat these as failures so they surface as
+    # review-required notes instead of fake documents.
     stripped = text.strip()
-    if stripped.startswith("[") and ("실패" in stripped or "설치되지 않" in stripped):
+    _sentinels = ("실패", "설치되지 않", "OCR", "스캔본", "비어 있")
+    if stripped.startswith("[") and any(tok in stripped for tok in _sentinels):
         return ExtractResult(path, source_type, "", False, stripped.strip("[]"))
 
     return ExtractResult(path, source_type, text, True)

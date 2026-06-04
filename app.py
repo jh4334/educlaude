@@ -18,6 +18,7 @@ from pathlib import Path
 import streamlit as st
 
 from schoolops import database as db
+from schoolops import extractors
 from schoolops.analyzers import ai_analyzer, similarity_search
 from schoolops.config import (
     CONFIG,
@@ -299,6 +300,14 @@ def page_notice_analysis() -> None:
     status = ai_analyzer.analyze_with_ai("", user_consent=False)
     st.markdown(f'<div class="schoolops-muted">AI 분석 상태: {html.escape(status.message)}</div>',
                 unsafe_allow_html=True)
+
+    # OCR status transparency (scanned PDFs)
+    ocr_ok, ocr_msg = extractors.ocr_availability()
+    icon = "🟢" if ocr_ok else "⚪"
+    st.markdown(
+        f'<div class="schoolops-muted">{icon} 스캔 PDF OCR: {html.escape(ocr_msg)} '
+        '(OCR은 기기 내에서만 처리되며 외부로 전송되지 않습니다.)</div>',
+        unsafe_allow_html=True)
 
 
 def page_inbox() -> None:
@@ -618,6 +627,20 @@ def page_settings() -> None:
         <p>• 키가 없어도 규칙 기반 분석으로 모든 기능이 동작합니다.</p>
         <p>• 외부 전송은 교사의 <b>명시적 동의</b>가 있어야만 가능하며, 전송 전 개인정보가 마스킹됩니다.</p>
         <p>• 본 MVP는 안전을 위해 실제 외부 업로드를 구현하지 않았습니다(원문 자동 전송 없음).</p>
+        </div>""",
+        unsafe_allow_html=True,
+    )
+
+    st.markdown('<div class="schoolops-section-title">스캔 PDF OCR (로컬)</div>', unsafe_allow_html=True)
+    ocr_ok, ocr_msg = extractors.ocr_availability()
+    st.markdown(
+        f"""<div class="schoolops-card">
+        <p>• OCR 상태: <b>{'사용 가능' if ocr_ok else '미설치'}</b></p>
+        <p>• {html.escape(ocr_msg)}</p>
+        <p>• 텍스트가 없는 스캔본 PDF를 자동 감지해 <b>기기 내에서만</b> OCR합니다.
+        이미지·텍스트가 외부로 전송되지 않습니다.</p>
+        <p>• 설치: <span class="schoolops-file-path">pip install pymupdf pytesseract pillow</span>
+        + Tesseract(한국어팩) 설치.</p>
         </div>""",
         unsafe_allow_html=True,
     )

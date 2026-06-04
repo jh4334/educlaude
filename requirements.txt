@@ -9,5 +9,12 @@ pymupdf>=1.23          # primary PDF backend (fitz)
 pypdf>=4.0            # fallback PDF backend
 python-dotenv>=1.0
 
+# Optional — local OCR for scanned (image-only) PDFs. Fully on-device.
+# Also requires the Tesseract binary + Korean language pack:
+#   Ubuntu/Debian: apt-get install tesseract-ocr tesseract-ocr-kor
+#   macOS:         brew install tesseract tesseract-lang
+pytesseract>=0.3.10
+pillow>=10.0
+
 # Optional — only used if you explicitly enable AI analysis with a key.
 # openai>=1.0

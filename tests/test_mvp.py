@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 
 from schoolops.analyzers import budget_extractor, rule_based_analyzer, risk_detector  # noqa: E402
 from schoolops.extractors import folder_loader  # noqa: E402
+from schoolops.extractors import ocr_extractor, pdf_extractor  # noqa: E402
 from schoolops.generators import docx_generator, excel_generator, handover_generator  # noqa: E402
 from schoolops.models import Budget, HandoverNote, Task  # noqa: E402
 from schoolops.utils import date_utils, privacy_utils  # noqa: E402
@@ -278,6 +279,60 @@ def test_handover_years_list(tmp_path):
     years = db.get_handover_years(db_file)
     assert 2026 in years and 2025 in years
     assert years == sorted(years, reverse=True)
+
+
+# ── New tests: OCR fallback for scanned PDFs ──────────────────────────────
+
+def test_ocr_availability_returns_tuple():
+    """ocr_availability() never raises and reports a clear status."""
+    available, message = ocr_extractor.ocr_availability()
+    assert isinstance(available, bool)
+    assert isinstance(message, str) and message
+    # is_available() must agree with the tuple form.
+    assert ocr_extractor.is_available() == available
+
+
+def test_ocr_graceful_when_unavailable():
+    """When OCR libs are missing, extract_text returns a sentinel, not a crash."""
+    if ocr_extractor.is_available():
+        return  # environment has OCR; degradation path not exercised
+    out = ocr_extractor.extract_text("/nonexistent/scan.pdf")
+    assert out.startswith("[OCR")  # bracketed sentinel → loader marks as review
+
+
+def test_scanned_detection_heuristic():
+    """_looks_scanned flags empty/sparse text but not real notices."""
+    assert pdf_extractor._looks_scanned("") is True
+    assert pdf_extractor._looks_scanned("   \n  ") is True
+    assert pdf_extractor._looks_scanned("...") is True  # punctuation only
+    real = "2026 과학의 날 행사 운영 계획 제출 안내 담당 정보부 마감 2026-03-27"
+    assert pdf_extractor._looks_scanned(real) is False
+
+
+def test_pdf_extractor_allow_ocr_flag_no_crash(tmp_path):
+    """A bogus PDF path must not raise, with OCR on or off."""
+    fake = tmp_path / "fake.pdf"
+    fake.write_text("not a real pdf")
+    out_with = pdf_extractor.extract_text(fake, allow_ocr=True)
+    out_without = pdf_extractor.extract_text(fake, allow_ocr=False)
+    assert isinstance(out_with, str) and isinstance(out_without, str)
+
+
+def test_ocr_sentinel_marks_failure_in_loader(tmp_path):
+    """OCR-style sentinel strings are surfaced as review-required failures."""
+    from schoolops.extractors import folder_loader as fl
+
+    # Simulate an extractor returning an OCR sentinel by monkeypatching dispatch.
+    fake = tmp_path / "scan.pdf"
+    fake.write_text("x")
+    original = fl._DISPATCH[".pdf"]
+    fl._DISPATCH[".pdf"] = lambda p: "[텍스트가 없는 스캔본 PDF로 보입니다.]"
+    try:
+        result = fl.extract_file(fake)
+    finally:
+        fl._DISPATCH[".pdf"] = original
+    assert result.ok is False
+    assert "스캔본" in (result.error or "")
 
 
 if __name__ == "__main__":
