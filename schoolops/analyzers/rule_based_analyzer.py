@@ -95,6 +95,8 @@ class AnalysisResult:
     deadline_label: str = ""           # submission / application / event / general
     labeled_deadlines: list = field(default_factory=list)  # [(label, date)]
     low_confidence_fields: list[str] = field(default_factory=list)
+    # field name → original-text snippet showing where the value came from
+    evidence: dict = field(default_factory=dict)
 
 
 def _classify_date_context(context: str) -> str:
@@ -118,31 +120,54 @@ _LABEL_KO = {
 _LABEL_PRIORITY = {"submission": 0, "application": 1, "general": 2, "event": 3}
 
 
-def _select_deadline(text: str, ref: _dt.date) -> tuple[_dt.date | None, str, list]:
+def _select_deadline(text: str, ref: _dt.date) -> tuple[_dt.date | None, str, list, str]:
     """Pick the best submission deadline from all dates, with labels.
 
-    Returns (chosen_date, chosen_label, [(label, date), ...]).
+    Returns (chosen_date, chosen_label, [(label, date), ...], evidence_line).
     A submission-type date wins over an earlier application/event date —
     this fixes picking 신청 시작일 instead of the real 제출 마감.
     """
     dates = date_utils.extract_dates(text, ref)
     if not dates:
-        return None, "", []
+        return None, "", [], ""
 
     labeled: list[tuple[str, _dt.date]] = []
+    starts: dict[_dt.date, int] = {}
     for pd in dates:
         if pd.start >= 0:
             window = text[max(0, pd.start - 30): pd.start + len(pd.raw)]
         else:
             window = ""
         labeled.append((_classify_date_context(window), pd.date))
+        starts.setdefault(pd.date, pd.start)
 
     # Choose by (label priority, earliest date) so the earliest submission
     # deadline wins; falls back gracefully when no submission date exists.
     chosen_label, chosen_date = min(
         labeled, key=lambda ld: (_LABEL_PRIORITY.get(ld[0], 9), ld[1])
     )
-    return chosen_date, chosen_label, labeled
+    evidence = _line_at(text, starts.get(chosen_date, -1))
+    return chosen_date, chosen_label, labeled, evidence
+
+
+def _line_at(text: str, pos: int, max_len: int = 90) -> str:
+    """Return the trimmed source line that contains char offset *pos*."""
+    if pos < 0 or pos >= len(text):
+        return ""
+    start = text.rfind("\n", 0, pos) + 1
+    end = text.find("\n", pos)
+    if end == -1:
+        end = len(text)
+    line = text[start:end].strip()
+    return line[:max_len]
+
+
+def _line_containing(text: str, needle: str | None, max_len: int = 90) -> str:
+    """Return the first source line that contains *needle*."""
+    if not needle:
+        return ""
+    idx = text.find(needle)
+    return _line_at(text, idx, max_len) if idx != -1 else ""
 
 
 def _infer_category(text: str, has_budget: bool, has_outputs: bool) -> str:
@@ -165,15 +190,17 @@ def _extract_title(text: str, title_hint: str | None) -> str:
     return text_utils.first_nonempty_line(text)
 
 
-def _extract_owner(text: str) -> str | None:
+def _extract_owner(text: str) -> tuple[str | None, str]:
+    """Return (owner, evidence_line)."""
     m = _OWNER_LINE_RE.search(text)
     if m:
-        return m.group(1)
+        return m.group(1), _line_at(text, m.start())
     # Fall back to any department keyword mention.
     for kw in ("행정실", "교무부", "연구부", "정보부", "학년부"):
-        if kw in text:
-            return kw
-    return None
+        idx = text.find(kw)
+        if idx != -1:
+            return kw, _line_at(text, idx)
+    return None, ""
 
 
 def _extract_issuer(text: str) -> str | None:
@@ -244,16 +271,33 @@ def analyze_document(
             required_outputs.append(canonical)
 
     # B: pick the submission-type deadline (not merely the earliest date).
-    due_date, deadline_label, labeled_deadlines = _select_deadline(text, ref)
+    due_date, deadline_label, labeled_deadlines, due_evidence = _select_deadline(text, ref)
     parsed = date_utils.extract_dates(text, ref)
     due_raw = next((p.raw for p in parsed if p.date == due_date), None)
 
-    owner = _extract_owner(text)
+    owner, owner_evidence = _extract_owner(text)
     issuer = _extract_issuer(text)
     recipient = _first_group(_RECIPIENT_RE, text)
     doc_number = _first_group(_DOCNUM_RE, text)
     related_doc = _first_group(_RELATED_RE, text)
     privacy = privacy_utils.scan(text)
+
+    # --- Field-level source evidence (why the system extracted each value) ---
+    evidence: dict[str, str] = {}
+    if due_date and due_evidence:
+        evidence["마감일"] = due_evidence
+    if owner and owner_evidence:
+        evidence["담당"] = owner_evidence
+    if recipient:
+        evidence["수신처"] = _line_containing(text, recipient)
+    if doc_number:
+        evidence["문서번호"] = _line_containing(text, doc_number)
+    if related_doc:
+        evidence["관련공문"] = _line_containing(text, related_doc)
+    if required_outputs:
+        out_line = _line_containing(text, "제출 서류") or _line_containing(text, "붙임")
+        if out_line:
+            evidence["제출물"] = out_line
 
     money_values = []
     for m in _MONEY_RE.findall(text):
@@ -323,4 +367,5 @@ def analyze_document(
         deadline_label=deadline_label,
         labeled_deadlines=labeled_deadlines,
         low_confidence_fields=low_conf,
+        evidence=evidence,
     )

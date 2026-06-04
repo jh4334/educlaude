@@ -9,13 +9,22 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..config import CONFIG, SAMPLE_DATA_DIR
-from . import docx_extractor, pdf_extractor, txt_extractor, xlsx_extractor
+from . import (
+    docx_extractor,
+    hwp_extractor,
+    hwpx_extractor,
+    pdf_extractor,
+    txt_extractor,
+    xlsx_extractor,
+)
 
 _DISPATCH = {
     ".pdf": pdf_extractor.extract_text,
     ".docx": docx_extractor.extract_text,
     ".xlsx": xlsx_extractor.extract_text,
     ".txt": txt_extractor.extract_text,
+    ".hwpx": hwpx_extractor.extract_text,
+    ".hwp": hwp_extractor.extract_text,
 }
 
 
@@ -58,7 +67,10 @@ def extract_file(path: str | Path) -> ExtractResult:
     # or a scanned PDF can't be read. Treat these as failures so they surface as
     # review-required notes instead of fake documents.
     stripped = text.strip()
-    _sentinels = ("실패", "설치되지 않", "OCR", "스캔본", "비어 있")
+    _sentinels = (
+        "실패", "설치되지 않", "라이브러리가 없", "OCR", "스캔본", "비어 있",
+        "찾지 못", "올바른", "인식하지 못", "손상",
+    )
     if stripped.startswith("[") and any(tok in stripped for tok in _sentinels):
         return ExtractResult(path, source_type, "", False, stripped.strip("[]"))
 

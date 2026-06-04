@@ -109,6 +109,7 @@ _MIGRATIONS = [
     ("budgets",        "evidence_status",  "TEXT DEFAULT '미확인'"),
     ("handover_notes", "year",             "INTEGER"),
     ("handover_notes", "procedure",        "TEXT"),
+    ("tasks",          "evidence",         "TEXT"),
 ]
 
 
@@ -200,14 +201,16 @@ def insert_task(task: Task, db_path: Path | str | None = None) -> int:
             """INSERT INTO tasks
                (title, category, due_date, owner, status, source_document_id,
                 required_outputs, risk_level, summary, confidence,
-                privacy_warning, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                privacy_warning, evidence, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 task.title, task.category, task.due_date, task.owner,
                 task.status, task.document_id,
                 json.dumps(task.required_outputs, ensure_ascii=False),
                 task.risk_level, task.summary, task.confidence,
-                task.privacy_warning, task.created_at, task.updated_at,
+                task.privacy_warning,
+                json.dumps(task.evidence, ensure_ascii=False),
+                task.created_at, task.updated_at,
             ),
         )
         return int(cur.lastrowid)
@@ -271,6 +274,13 @@ def _row_to_task(row: sqlite3.Row) -> Task:
         outputs = json.loads(row["required_outputs"]) if row["required_outputs"] else []
     except (json.JSONDecodeError, TypeError):
         outputs = []
+    keys = row.keys()
+    evidence: dict = {}
+    if "evidence" in keys and row["evidence"]:
+        try:
+            evidence = json.loads(row["evidence"])
+        except (json.JSONDecodeError, TypeError):
+            evidence = {}
     return Task(
         task_id=row["task_id"],
         title=row["title"],
@@ -284,6 +294,7 @@ def _row_to_task(row: sqlite3.Row) -> Task:
         summary=row["summary"] or "",
         confidence=row["confidence"] or 0.0,
         privacy_warning=row["privacy_warning"] or "",
+        evidence=evidence,
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )

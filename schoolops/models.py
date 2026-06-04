@@ -58,6 +58,7 @@ class Task:
     summary: str = ""
     confidence: float = 0.0
     privacy_warning: str = ""
+    evidence: dict = field(default_factory=dict)  # field → source snippet
     created_at: str = field(default_factory=_now)
     updated_at: str = field(default_factory=_now)
 

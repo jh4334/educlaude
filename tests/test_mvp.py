@@ -21,7 +21,13 @@ sys.path.insert(0, str(ROOT))
 
 from schoolops.analyzers import budget_extractor, rule_based_analyzer, risk_detector  # noqa: E402
 from schoolops.extractors import folder_loader  # noqa: E402
-from schoolops.extractors import ocr_extractor, pdf_extractor  # noqa: E402
+from schoolops.extractors import (  # noqa: E402
+    folder_loader as fl_mod,
+    hwp_extractor,
+    hwpx_extractor,
+    ocr_extractor,
+    pdf_extractor,
+)
 from schoolops.generators import docx_generator, excel_generator, handover_generator  # noqa: E402
 from schoolops.models import Budget, HandoverNote, Task  # noqa: E402
 from schoolops.utils import date_utils, privacy_utils  # noqa: E402
@@ -439,6 +445,129 @@ def test_weak_triggers_excluded(tmp_path):
     triggers = learning_service.record_correction(task, "owner", "교무부", db_path=db_file)
     # None of the weak generic tokens should be stored as a trigger.
     assert all(t not in {"안내", "제출", "공문", "요청"} for t in triggers), triggers
+
+
+# ── New tests: HWP / HWPX (한글) support ──────────────────────────────────
+
+def _make_hwpx(path: Path, paragraphs: list[str]) -> None:
+    """Write a minimal valid HWPX (OWPML) file for testing."""
+    import zipfile
+
+    ns = "http://www.hancom.co.kr/hwpml/2011/paragraph"
+    body = "".join(
+        f"<hp:p><hp:run><hp:t>{p}</hp:t></hp:run></hp:p>" for p in paragraphs
+    )
+    section = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" '
+        f'xmlns:hp="{ns}">{body}</hs:sec>'
+    )
+    with zipfile.ZipFile(str(path), "w") as zf:
+        zf.writestr("mimetype", "application/hwp+zip")
+        zf.writestr("Contents/section0.xml", section)
+
+
+def test_hwpx_extraction(tmp_path):
+    path = tmp_path / "notice.hwpx"
+    _make_hwpx(path, [
+        "제목: 2026 과학의 날 행사 운영 계획 제출 안내",
+        "제출 기한: 2026. 3. 27.까지",
+        "담당: 정보부 김과학 부장",
+    ])
+    text = hwpx_extractor.extract_text(path)
+    assert "과학의 날" in text
+    assert "2026. 3. 27" in text
+    assert "정보부" in text
+
+
+def test_hwpx_via_folder_loader(tmp_path):
+    path = tmp_path / "n.hwpx"
+    _make_hwpx(path, ["제목: 테스트", "제출 기한: 2026. 9. 1.까지"])
+    result = fl_mod.extract_file(path)
+    assert result.ok is True
+    assert result.source_type == "hwpx"
+    assert "테스트" in result.text
+
+
+def test_hwpx_analysis_pipeline(tmp_path):
+    path = tmp_path / "n.hwpx"
+    _make_hwpx(path, [
+        "제목: 교원 연수 신청 안내",
+        "신청 기간: 2026. 5. 7. ~ 2026. 5. 14.",
+        "명단 제출일: 2026. 5. 16.",
+        "담당: 연구부",
+    ])
+    text = hwpx_extractor.extract_text(path)
+    result = rule_based_analyzer.analyze_document(text, reference=REF)
+    assert result.due_date == _dt.date(2026, 5, 16)
+    assert result.owner == "연구부"
+
+
+def test_hwpx_bad_zip_graceful(tmp_path):
+    path = tmp_path / "broken.hwpx"
+    path.write_bytes(b"not a zip file")
+    out = hwpx_extractor.extract_text(path)
+    assert out.startswith("[")  # sentinel, not a crash
+
+
+def test_hwp_decode_section_logic():
+    """zlib + UTF-16LE recovery works on a synthetic HWP section payload."""
+    import zlib
+
+    text = "제출 기한: 2026. 3. 27.까지"
+    payload = b"\x00\x00" + text.encode("utf-16-le") + b"\x01\x00"
+    raw_deflate = zlib.compress(payload)[2:]  # strip 2-byte zlib header
+    decoded = hwp_extractor._decode_section(raw_deflate)
+    assert "제출 기한" in decoded
+
+
+def test_hwp_graceful_on_non_ole(tmp_path):
+    path = tmp_path / "fake.hwp"
+    path.write_bytes(b"not an OLE file")
+    out = hwp_extractor.extract_text(path)
+    assert out.startswith("[")  # sentinel (missing lib or not-OLE), no crash
+
+
+def test_hwp_sentinel_marks_failure_in_loader(tmp_path):
+    path = tmp_path / "fake.hwp"
+    path.write_bytes(b"not an OLE file")
+    result = fl_mod.extract_file(path)
+    assert result.ok is False
+
+
+# ── New tests: field-level source evidence ───────────────────────────────
+
+def test_evidence_capture():
+    text = (
+        "문서번호: 한빛중-연구-2026-0501\n"
+        "수신: 전 교직원\n"
+        "관련: 한빛교육지원청 2026-118호\n"
+        "제목: 교원 직무연수 신청 안내\n"
+        "참석자 명단 제출일: 2026. 5. 16.\n"
+        "제출 서류: 신청서, 명단\n"
+        "담당: 연구부 이연수 부장\n"
+    )
+    result = rule_based_analyzer.analyze_document(text, reference=REF)
+    ev = result.evidence
+    assert "마감일" in ev and "2026. 5. 16" in ev["마감일"]
+    assert "담당" in ev and "연구부" in ev["담당"]
+    assert "수신처" in ev and "전 교직원" in ev["수신처"]
+    assert "문서번호" in ev and "0501" in ev["문서번호"]
+
+
+def test_evidence_persisted_on_task(tmp_path):
+    from schoolops import database as db
+    from schoolops.models import Document
+
+    db_file = tmp_path / "ev_task.db"
+    db.init_db(db_file)
+    doc_id = db.insert_document(Document(title="공문", source_type="txt", text=""), db_file)
+    task = Task(title="업무", category="연수", document_id=doc_id,
+                evidence={"마감일": "제출일: 2026. 5. 16.", "담당": "담당: 연구부"})
+    task.task_id = db.insert_task(task, db_file)
+    loaded = db.get_task(task.task_id, db_file)
+    assert loaded.evidence.get("마감일") == "제출일: 2026. 5. 16."
+    assert loaded.evidence.get("담당") == "담당: 연구부"
 
 
 if __name__ == "__main__":

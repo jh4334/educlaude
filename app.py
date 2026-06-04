@@ -128,7 +128,27 @@ def render_task_card(task, source_map: dict[int, str]) -> None:
             unsafe_allow_html=True,
         )
 
+    render_evidence(task)
     render_budget_panel(task)
+
+
+def render_evidence(task) -> None:
+    """Show where each extracted value came from in the source document."""
+    if not task.evidence:
+        return
+    rows = "".join(
+        f'<div class="schoolops-kv"><span class="k">{html.escape(field)}</span><br>'
+        f'<span class="schoolops-file-path">{html.escape(snippet)}</span></div>'
+        for field, snippet in task.evidence.items() if snippet
+    )
+    if not rows:
+        return
+    with st.expander("🔎 추출 근거 (원문 출처) — 교사 검증용"):
+        st.markdown(
+            '<div class="schoolops-muted">아래는 각 항목을 추출한 원문 문장입니다. '
+            '값이 맞는지 1초 만에 확인하세요.</div>' + rows,
+            unsafe_allow_html=True,
+        )
 
 
 def render_budget_panel(task) -> None:

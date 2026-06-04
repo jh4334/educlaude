@@ -59,7 +59,7 @@ class AppConfig:
     openai_api_key: str | None = field(default=None)
     use_ai: bool = field(default=False)
     supported_extensions: tuple[str, ...] = field(
-        default=(".pdf", ".docx", ".xlsx", ".txt")
+        default=(".pdf", ".docx", ".xlsx", ".txt", ".hwp", ".hwpx")
     )
 
     @classmethod

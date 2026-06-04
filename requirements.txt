@@ -7,6 +7,7 @@ openpyxl>=3.1
 python-docx>=1.1
 pymupdf>=1.23          # primary PDF backend (fitz)
 pypdf>=4.0            # fallback PDF backend
+olefile>=0.46         # legacy .hwp (한글) extraction; .hwpx needs no extra deps
 python-dotenv>=1.0
 
 # Optional — local OCR for scanned (image-only) PDFs. Fully on-device.

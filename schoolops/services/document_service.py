@@ -88,6 +88,7 @@ def _ingest_one(result: folder_loader.ExtractResult) -> IngestItem:
         summary=analysis.summary + risk_note + conf_note + learn_note,
         confidence=analysis.confidence,
         privacy_warning=privacy_warning,
+        evidence=analysis.evidence,
     )
     task_id = db.insert_task(task)
 
