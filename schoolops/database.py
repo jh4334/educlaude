@@ -89,6 +89,17 @@ CREATE TABLE IF NOT EXISTS handover_notes (
     created_at       TEXT,
     FOREIGN KEY (task_id) REFERENCES tasks(task_id)
 );
+
+CREATE TABLE IF NOT EXISTS learned_rules (
+    rule_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    field      TEXT,          -- 'owner' | 'category'
+    trigger    TEXT,          -- keyword that must appear in the document
+    value      TEXT,          -- corrected value to apply
+    hits       INTEGER DEFAULT 1,
+    created_at TEXT,
+    updated_at TEXT,
+    UNIQUE(field, trigger)
+);
 """
 
 # Columns added after initial release — migrated via ALTER TABLE so existing
@@ -210,6 +221,33 @@ def update_task_status(task_id: int, status: str, db_path: Path | str | None = N
             "UPDATE tasks SET status=?, updated_at=? WHERE task_id=?",
             (status, _dt.datetime.now().isoformat(timespec="seconds"), task_id),
         )
+
+
+def update_task_fields(
+    task_id: int,
+    title: str | None = None,
+    category: str | None = None,
+    due_date: str | None = None,
+    owner: str | None = None,
+    db_path: Path | str | None = None,
+) -> None:
+    """Update editable task fields (used by teacher corrections)."""
+    import datetime as _dt
+
+    sets: list[str] = []
+    params: list = []
+    for col, val in (("title", title), ("category", category),
+                     ("due_date", due_date), ("owner", owner)):
+        if val is not None:
+            sets.append(f"{col}=?")
+            params.append(val)
+    if not sets:
+        return
+    sets.append("updated_at=?")
+    params.append(_dt.datetime.now().isoformat(timespec="seconds"))
+    params.append(task_id)
+    with get_connection(db_path) as conn:
+        conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE task_id=?", params)
 
 
 def get_tasks(db_path: Path | str | None = None) -> list[Task]:
@@ -400,8 +438,61 @@ def _row_to_handover(r: sqlite3.Row) -> HandoverNote:
     )
 
 
+# --- Learned rules (local, privacy-safe extraction learning) -------------
+def upsert_learned_rule(
+    field: str, trigger: str, value: str, db_path: Path | str | None = None
+) -> None:
+    """Insert or reinforce a learned (field, trigger) → value rule.
+
+    Re-correcting the same trigger increments its hit count and refreshes the
+    value, so the most recent teacher decision wins.
+    """
+    import datetime as _dt
+
+    now = _dt.datetime.now().isoformat(timespec="seconds")
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """INSERT INTO learned_rules (field, trigger, value, hits, created_at, updated_at)
+               VALUES (?,?,?,1,?,?)
+               ON CONFLICT(field, trigger) DO UPDATE SET
+                 value=excluded.value,
+                 hits=hits+1,
+                 updated_at=excluded.updated_at""",
+            (field, trigger, value, now, now),
+        )
+
+
+def get_learned_rules(
+    field: str | None = None, db_path: Path | str | None = None
+) -> list[dict]:
+    with get_connection(db_path) as conn:
+        if field:
+            rows = conn.execute(
+                "SELECT * FROM learned_rules WHERE field=? ORDER BY hits DESC", (field,)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM learned_rules ORDER BY hits DESC, updated_at DESC"
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def count_learned_rules(db_path: Path | str | None = None) -> int:
+    with get_connection(db_path) as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM learned_rules").fetchone()[0])
+
+
+def reset_learned_rules(db_path: Path | str | None = None) -> None:
+    with get_connection(db_path) as conn:
+        conn.execute("DELETE FROM learned_rules")
+
+
 def reset_db(db_path: Path | str | None = None) -> None:
-    """Drop all rows (used by the Settings/Safety page and tests)."""
+    """Drop all rows (used by the Settings/Safety page and tests).
+
+    Learned rules are preserved by default so the system keeps what it has
+    learned across re-analysis; use reset_learned_rules() to clear them.
+    """
     with get_connection(db_path) as conn:
         for table in ("outputs", "budgets", "handover_notes", "tasks", "documents"):
             conn.execute(f"DELETE FROM {table}")

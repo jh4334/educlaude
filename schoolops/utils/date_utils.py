@@ -28,6 +28,7 @@ class ParsedDate:
     date: _dt.date
     raw: str
     had_year: bool
+    start: int = -1  # char offset in the source text (-1 if unknown)
 
 
 def _safe_date(y: int, m: int, d: int) -> _dt.date | None:
@@ -66,7 +67,10 @@ def extract_dates(text: str, reference: _dt.date | None = None) -> list[ParsedDa
                     date = _safe_date(ref.year + 1, m, d)
             if date and date not in seen:
                 seen.add(date)
-                found.append(ParsedDate(date=date, raw=match.group(0).strip(), had_year=had_year))
+                found.append(ParsedDate(
+                    date=date, raw=match.group(0).strip(),
+                    had_year=had_year, start=match.start(),
+                ))
 
     found.sort(key=lambda p: p.date)
     return found

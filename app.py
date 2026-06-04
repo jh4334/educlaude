@@ -38,7 +38,12 @@ from schoolops.models import (
     STATUS_DONE,
     STATUS_IN_PROGRESS,
 )
-from schoolops.services import document_service, export_service, task_service
+from schoolops.services import (
+    document_service,
+    export_service,
+    learning_service,
+    task_service,
+)
 from schoolops.ui_theme import css
 from schoolops.utils import privacy_utils
 
@@ -206,6 +211,49 @@ def render_action_panel(task, source_map: dict[int, str]) -> None:
                 key=f"dl_{task.task_id}",
             )
     st.markdown("</div>", unsafe_allow_html=True)
+
+    render_correction_form(task)
+
+
+def render_correction_form(task) -> None:
+    """Teacher correction form — edits the task and teaches the extractor."""
+    with st.expander("✏️ 정보 수정 / 추출 규칙 학습"):
+        st.markdown('<div class="schoolops-muted">담당·업무유형을 고치면 같은 키워드의 '
+                    '다음 공문에 자동 적용됩니다(로컬 학습, 외부 전송 없음).</div>',
+                    unsafe_allow_html=True)
+        c1, c2 = st.columns(2)
+        with c1:
+            new_owner = st.text_input("담당", value=task.owner or "",
+                                      key=f"edit_owner_{task.task_id}")
+            new_due = st.text_input("마감일 (YYYY-MM-DD)", value=task.due_date or "",
+                                    key=f"edit_due_{task.task_id}")
+        with c2:
+            cats = ["행사", "예산", "연수", "보고", "공모", "일반"]
+            cur_idx = cats.index(task.category) if task.category in cats else len(cats) - 1
+            new_cat = st.selectbox("업무유형", cats, index=cur_idx,
+                                   key=f"edit_cat_{task.task_id}")
+            new_title = st.text_input("제목", value=task.title,
+                                      key=f"edit_title_{task.task_id}")
+
+        if st.button("수정 저장 + 학습", type="primary", key=f"save_edit_{task.task_id}"):
+            db.update_task_fields(
+                task.task_id,
+                title=new_title or None,
+                category=new_cat,
+                due_date=(new_due.strip() or None),
+                owner=(new_owner.strip() or None),
+            )
+            learned_triggers: list[str] = []
+            if new_owner.strip() and new_owner.strip() != (task.owner or ""):
+                learned_triggers += learning_service.record_correction(task, "owner", new_owner)
+            if new_cat != task.category:
+                learning_service.record_correction(task, "category", new_cat)
+                learned_triggers.append(f"유형→{new_cat}")
+            if learned_triggers:
+                st.success("수정 저장됨. 학습된 트리거: " + ", ".join(learned_triggers))
+            else:
+                st.success("수정이 저장되었습니다.")
+            st.rerun()
 
 
 # --------------------------------------------------------------------------
@@ -656,14 +704,36 @@ def page_settings() -> None:
         else:
             st.success("개인정보 의심 패턴이 발견되지 않았습니다.")
 
+    st.markdown('<div class="schoolops-section-title">학습된 추출 규칙</div>', unsafe_allow_html=True)
+    rules = learning_service.learned_summary()
+    st.markdown(
+        f'<div class="schoolops-muted">교사 수정으로 학습된 규칙 {len(rules)}건 — '
+        '같은 키워드의 공문에 담당·업무유형을 자동 적용합니다. 모두 로컬 저장입니다.</div>',
+        unsafe_allow_html=True)
+    if rules:
+        field_ko = {"owner": "담당", "category": "업무유형"}
+        st.dataframe(
+            [{
+                "필드": field_ko.get(r["field"], r["field"]),
+                "트리거 키워드": r["trigger"],
+                "적용 값": r["value"],
+                "강화 횟수": r["hits"],
+            } for r in rules],
+            use_container_width=True, hide_index=True,
+        )
+        if st.button("학습 규칙 모두 삭제", key="reset_rules"):
+            db.reset_learned_rules()
+            st.success("학습 규칙을 초기화했습니다.")
+            st.rerun()
+
     st.markdown('<div class="schoolops-section-title">데이터 초기화</div>', unsafe_allow_html=True)
-    st.markdown('<div class="schoolops-muted">분석된 문서·업무·산출 기록을 모두 삭제합니다(로컬 DB).</div>',
+    st.markdown('<div class="schoolops-muted">분석된 문서·업무·산출 기록을 삭제합니다(학습 규칙은 유지).</div>',
                 unsafe_allow_html=True)
     if st.button("모든 분석 데이터 삭제", key="reset_db"):
         db.reset_db()
         for k in list(st.session_state.keys()):
             del st.session_state[k]
-        st.success("초기화했습니다.")
+        st.success("초기화했습니다(학습 규칙은 유지됨).")
         st.rerun()
 
 

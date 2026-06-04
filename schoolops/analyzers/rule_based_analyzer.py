@@ -58,6 +58,17 @@ _TITLE_RE = re.compile(r"제\s*목\s*[:：]\s*(.+)")
 _MONEY_RE = re.compile(r"([0-9][0-9,]{2,})\s*원")
 # issuer like "○○교육청", "○○고등학교", "교육부"
 _ISSUER_RE = re.compile(r"([가-힣]{2,}(교육청|교육지원청|교육부|초등학교|중학교|고등학교))")
+# 수신: ... / 수신처: ...
+_RECIPIENT_RE = re.compile(r"수\s*신\s*처?\s*[:：]\s*([^\n]+)")
+# 문서번호: ... / 문서 번호: ...
+_DOCNUM_RE = re.compile(r"문\s*서\s*번\s*호\s*[:：]\s*([^\n]+)")
+# 관련: ...호 / 관련 공문: ...
+_RELATED_RE = re.compile(r"관\s*련\s*(?:공문)?\s*[:：]\s*([^\n]+)")
+
+# Context hints used to label each detected date by its purpose.
+_SUBMISSION_HINTS = ("제출 기한", "제출기한", "제출일", "마감", "까지", "제출", "기한")
+_APPLICATION_HINTS = ("신청 기간", "신청기간", "신청", "접수")
+_EVENT_HINTS = ("행사일", "행사", "실시", "개최", "일시")
 
 
 @dataclass
@@ -77,6 +88,61 @@ class AnalysisResult:
     confidence: float
     needs_submission: bool
     signals: dict = field(default_factory=dict)
+    # --- B: richer extraction -------------------------------------------
+    recipient: str | None = None       # 수신처
+    doc_number: str | None = None      # 문서번호
+    related_doc: str | None = None     # 관련 공문
+    deadline_label: str = ""           # submission / application / event / general
+    labeled_deadlines: list = field(default_factory=list)  # [(label, date)]
+    low_confidence_fields: list[str] = field(default_factory=list)
+
+
+def _classify_date_context(context: str) -> str:
+    """Label a date by the keywords surrounding it."""
+    if any(h in context for h in _SUBMISSION_HINTS):
+        return "submission"
+    if any(h in context for h in _APPLICATION_HINTS):
+        return "application"
+    if any(h in context for h in _EVENT_HINTS):
+        return "event"
+    return "general"
+
+
+# Korean label for each date purpose, for display.
+_LABEL_KO = {
+    "submission": "제출 마감", "application": "신청/접수",
+    "event": "행사/실시", "general": "기타 일자",
+}
+
+# Preference order when choosing the single due_date.
+_LABEL_PRIORITY = {"submission": 0, "application": 1, "general": 2, "event": 3}
+
+
+def _select_deadline(text: str, ref: _dt.date) -> tuple[_dt.date | None, str, list]:
+    """Pick the best submission deadline from all dates, with labels.
+
+    Returns (chosen_date, chosen_label, [(label, date), ...]).
+    A submission-type date wins over an earlier application/event date —
+    this fixes picking 신청 시작일 instead of the real 제출 마감.
+    """
+    dates = date_utils.extract_dates(text, ref)
+    if not dates:
+        return None, "", []
+
+    labeled: list[tuple[str, _dt.date]] = []
+    for pd in dates:
+        if pd.start >= 0:
+            window = text[max(0, pd.start - 30): pd.start + len(pd.raw)]
+        else:
+            window = ""
+        labeled.append((_classify_date_context(window), pd.date))
+
+    # Choose by (label priority, earliest date) so the earliest submission
+    # deadline wins; falls back gracefully when no submission date exists.
+    chosen_label, chosen_date = min(
+        labeled, key=lambda ld: (_LABEL_PRIORITY.get(ld[0], 9), ld[1])
+    )
+    return chosen_date, chosen_label, labeled
 
 
 def _infer_category(text: str, has_budget: bool, has_outputs: bool) -> str:
@@ -115,9 +181,18 @@ def _extract_issuer(text: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _first_group(pattern: re.Pattern, text: str, max_len: int = 60) -> str | None:
+    m = pattern.search(text)
+    if not m:
+        return None
+    return m.group(1).strip()[:max_len] or None
+
+
 def _build_summary(
     title: str, due: _dt.date | None, owner: str | None,
     outputs: list[str], category: str,
+    recipient: str | None = None, related_doc: str | None = None,
+    labeled_deadlines: list | None = None,
 ) -> str:
     parts = [f"[{category}] {title}"]
     if due:
@@ -129,6 +204,18 @@ def _build_summary(
         parts.append(f"담당 {owner}")
     if outputs:
         parts.append("제출물: " + ", ".join(outputs[:4]))
+    if recipient:
+        parts.append(f"수신 {recipient}")
+    if related_doc:
+        parts.append(f"관련 {related_doc}")
+    # When multiple distinct dates exist, list the others for awareness.
+    if labeled_deadlines and len(labeled_deadlines) > 1:
+        others = [
+            f"{_LABEL_KO.get(lbl, '기타')} {d.isoformat()}"
+            for lbl, d in labeled_deadlines if d != due
+        ]
+        if others:
+            parts.append("기타 일정: " + ", ".join(others[:3]))
     return " · ".join(parts)
 
 
@@ -156,12 +243,16 @@ def analyze_document(
         if canonical not in required_outputs:
             required_outputs.append(canonical)
 
-    due_date = date_utils.earliest_deadline(text, ref)
+    # B: pick the submission-type deadline (not merely the earliest date).
+    due_date, deadline_label, labeled_deadlines = _select_deadline(text, ref)
     parsed = date_utils.extract_dates(text, ref)
-    due_raw = parsed[0].raw if parsed else None
+    due_raw = next((p.raw for p in parsed if p.date == due_date), None)
 
     owner = _extract_owner(text)
     issuer = _extract_issuer(text)
+    recipient = _first_group(_RECIPIENT_RE, text)
+    doc_number = _first_group(_DOCNUM_RE, text)
+    related_doc = _first_group(_RELATED_RE, text)
     privacy = privacy_utils.scan(text)
 
     money_values = []
@@ -194,7 +285,21 @@ def analyze_document(
     confidence = round(sum(weights[k] for k, v in signals.items() if v), 2)
     confidence = min(confidence, 0.99)
 
-    summary = _build_summary(title, due_date, owner, required_outputs, category)
+    # B: flag fields that need a teacher's eye.
+    low_conf: list[str] = []
+    if due_date is not None and deadline_label != "submission":
+        low_conf.append(
+            f"마감일 확인 필요 — 자동 인식 일자가 '{_LABEL_KO.get(deadline_label, '기타')}' 성격입니다"
+        )
+    if needs_submission and due_date is None:
+        low_conf.append("제출 요구 정황은 있으나 마감일 미인식")
+    if owner is None and needs_submission:
+        low_conf.append("담당 미인식 — 확인 필요")
+
+    summary = _build_summary(
+        title, due_date, owner, required_outputs, category,
+        recipient, related_doc, labeled_deadlines,
+    )
 
     return AnalysisResult(
         title=title,
@@ -212,4 +317,10 @@ def analyze_document(
         confidence=confidence,
         needs_submission=needs_submission,
         signals=signals,
+        recipient=recipient,
+        doc_number=doc_number,
+        related_doc=related_doc,
+        deadline_label=deadline_label,
+        labeled_deadlines=labeled_deadlines,
+        low_confidence_fields=low_conf,
     )

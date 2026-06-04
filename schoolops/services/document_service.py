@@ -14,6 +14,7 @@ from ..analyzers import budget_extractor, rule_based_analyzer, risk_detector
 from ..extractors import folder_loader
 from ..models import Budget, Document, Task
 from ..utils import date_utils
+from . import learning_service
 
 
 @dataclass
@@ -50,6 +51,12 @@ def _ingest_one(result: folder_loader.ExtractResult) -> IngestItem:
         return IngestItem(file_name=result.name, ok=False, error=result.error)
 
     analysis = rule_based_analyzer.analyze_document(result.text, title_hint=None)
+
+    # A: apply previously learned teacher corrections (owner / category).
+    learned = learning_service.apply_learned_rules(result.text, analysis.title)
+    owner = learned.get("owner", analysis.owner)
+    category = learned.get("category", analysis.category)
+
     risk = risk_detector.assess_risk(analysis)
 
     document = Document(
@@ -66,15 +73,19 @@ def _ingest_one(result: folder_loader.ExtractResult) -> IngestItem:
     privacy_warning = (
         analysis.privacy.summary() if analysis.privacy.has_privacy else ""
     )
+    learn_note = " | 학습규칙 적용됨" if learned else ""
+    risk_note = (" | 위험요인: " + "; ".join(risk.reasons)) if risk.reasons else ""
+    conf_note = (" | 검토필요: " + "; ".join(analysis.low_confidence_fields)) \
+        if analysis.low_confidence_fields else ""
     task = Task(
         title=analysis.title,
-        category=analysis.category,
+        category=category,
         document_id=document_id,
         due_date=date_utils.to_iso(analysis.due_date),
-        owner=analysis.owner,
+        owner=owner,
         required_outputs=analysis.required_outputs,
         risk_level=risk.level,
-        summary=analysis.summary + (" | 위험요인: " + "; ".join(risk.reasons) if risk.reasons else ""),
+        summary=analysis.summary + risk_note + conf_note + learn_note,
         confidence=analysis.confidence,
         privacy_warning=privacy_warning,
     )

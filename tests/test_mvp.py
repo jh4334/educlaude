@@ -335,6 +335,112 @@ def test_ocr_sentinel_marks_failure_in_loader(tmp_path):
     assert "스캔본" in (result.error or "")
 
 
+# ── New tests: B — extraction quality ────────────────────────────────────
+
+def test_labeled_deadline_prefers_submission():
+    """신청 시작일이 아니라 제출 마감을 due_date로 선택해야 한다."""
+    text = (
+        "교원 직무연수 신청 안내. "
+        "신청 기간: 2026. 5. 7. ~ 2026. 5. 14. "
+        "참석자 명단 제출일: 2026. 5. 16."
+    )
+    result = rule_based_analyzer.analyze_document(text, reference=REF)
+    assert result.due_date == _dt.date(2026, 5, 16), result.due_date
+    assert result.deadline_label == "submission"
+    # All three dates should be detected and labeled.
+    labels = {lbl for lbl, _ in result.labeled_deadlines}
+    assert "application" in labels and "submission" in labels
+
+
+def test_recipient_docnum_related_extraction():
+    text = (
+        "문서번호: 한빛중-연구-2026-0501\n"
+        "수신: 전 교직원\n"
+        "관련: 한빛교육지원청 2026-미래교육-118호\n"
+        "제목: 교원 직무연수 신청 안내"
+    )
+    result = rule_based_analyzer.analyze_document(text, reference=REF)
+    assert result.recipient == "전 교직원"
+    assert "0501" in (result.doc_number or "")
+    assert "118호" in (result.related_doc or "")
+
+
+def test_low_confidence_flag_when_no_submission_date():
+    """행사일만 있고 제출 마감이 없으면 확인 필요 플래그가 떠야 한다."""
+    text = "체육대회 행사일: 2026. 6. 1. 실시 예정."
+    result = rule_based_analyzer.analyze_document(text, reference=REF)
+    # The only date is an event date → flagged for review.
+    assert result.deadline_label in ("event", "general")
+    assert any("확인 필요" in f for f in result.low_confidence_fields)
+
+
+# ── New tests: A — learned extraction rules ──────────────────────────────
+
+def test_learning_record_and_apply(tmp_path):
+    from schoolops import database as db
+    from schoolops.services import learning_service
+
+    db_file = tmp_path / "learn.db"
+    db.init_db(db_file)
+
+    task = Task(title="2026 디지털 선도학교 운영 계획", category="일반",
+                owner="발신", task_id=1)
+    triggers = learning_service.record_correction(task, "owner", "정보부", db_path=db_file)
+    assert triggers, "should derive at least one trigger"
+    learning_service.record_correction(task, "category", "예산", db_path=db_file)
+
+    # A new document mentioning the trigger keyword gets the learned values.
+    new_text = "2027 디지털 선도학교 사업 추진 안내"
+    applied = learning_service.apply_learned_rules(new_text, new_text, db_path=db_file)
+    assert applied.get("owner") == "정보부", applied
+    assert applied.get("category") == "예산", applied
+
+
+def test_learning_reinforcement_increments_hits(tmp_path):
+    from schoolops import database as db
+    from schoolops.services import learning_service
+
+    db_file = tmp_path / "reinf.db"
+    db.init_db(db_file)
+    task = Task(title="디지털 선도학교 정산", category="일반", task_id=1)
+    learning_service.record_correction(task, "owner", "정보부", db_path=db_file)
+    learning_service.record_correction(task, "owner", "정보부", db_path=db_file)
+    rules = db.get_learned_rules("owner", db_file)
+    assert rules and rules[0]["hits"] >= 2
+
+
+def test_update_task_fields_roundtrip(tmp_path):
+    from schoolops import database as db
+    from schoolops.models import Document
+
+    db_file = tmp_path / "edit.db"
+    db.init_db(db_file)
+    doc_id = db.insert_document(Document(title="공문", source_type="txt", text=""), db_file)
+    task = Task(title="원래 제목", category="일반", document_id=doc_id, owner="미지정")
+    task.task_id = db.insert_task(task, db_file)
+
+    db.update_task_fields(task.task_id, title="수정 제목", category="예산",
+                          due_date="2026-07-01", owner="행정실", db_path=db_file)
+    updated = db.get_task(task.task_id, db_file)
+    assert updated.title == "수정 제목"
+    assert updated.category == "예산"
+    assert updated.due_date == "2026-07-01"
+    assert updated.owner == "행정실"
+
+
+def test_weak_triggers_excluded(tmp_path):
+    """Generic words like 안내/제출 should not become triggers."""
+    from schoolops import database as db
+    from schoolops.services import learning_service
+
+    db_file = tmp_path / "weak.db"
+    db.init_db(db_file)
+    task = Task(title="제출 안내 공문 요청", category="일반", task_id=1)
+    triggers = learning_service.record_correction(task, "owner", "교무부", db_path=db_file)
+    # None of the weak generic tokens should be stored as a trigger.
+    assert all(t not in {"안내", "제출", "공문", "요청"} for t in triggers), triggers
+
+
 if __name__ == "__main__":
     failures = 0
     tmp = Path(tempfile.mkdtemp())
