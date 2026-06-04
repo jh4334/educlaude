@@ -1,0 +1,13 @@
+# SchoolOps Copilot — 공문비서 1.0 (MVP) dependencies
+# The app runs fully offline / without any API key.
+
+streamlit>=1.30
+pandas>=2.0
+openpyxl>=3.1
+python-docx>=1.1
+pymupdf>=1.23          # primary PDF backend (fitz)
+pypdf>=4.0            # fallback PDF backend
+python-dotenv>=1.0
+
+# Optional — only used if you explicitly enable AI analysis with a key.
+# openai>=1.0
